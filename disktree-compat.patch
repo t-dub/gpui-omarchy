@@ -1,0 +1,133 @@
+--- a/src/system_theme.rs
++++ b/src/system_theme.rs
+@@ -164,27 +164,49 @@
+             }
+         };
+         // Derive neutral layers from the user's colors, never another theme.
+-        let surface =
+-            color(&["lighter_background"])?.unwrap_or_else(|| mix(background, foreground, 0.05));
+-        let inset =
+-            color(&["dark_background"])?.unwrap_or_else(|| mix(background, foreground, 0.08));
++        // A shared ink must work on every neutral layer that carries it.
++        // If a layer reverses polarity, use the canvas for that layer alone.
++        let limit = contrasting_ink(background);
++        let layer = |fill| {
++            if contrast(fill, limit) >= MIN_CONTRAST {
++                fill
++            } else {
++                background
++            }
++        };
++        let surface = layer(
++            color(&["lighter_background"])?.unwrap_or_else(|| mix(background, foreground, 0.05)),
++        );
++        let inset = layer(
++            color(&["dark_background"])?.unwrap_or_else(|| mix(background, foreground, 0.08)),
++        );
++        let panels = [background, surface];
++        let neutrals = [background, surface, inset];
++        let foreground = readable(foreground, limit, &neutrals);
++        let secondary = readable(mix(background, foreground, 0.75), limit, &neutrals);
++        // Selection ink may be the canvas itself (inverted terminal selections).
++        // Headings need the strongest emphasis when that fallback is unusable.
+         let bright =
+             color(&["bright_foreground", "selection_foreground", "cursor"])?.unwrap_or(foreground);
+-        let secondary = mix(background, foreground, 0.75);
+-        let black: Hsla = rgb(0x000000).into();
+-        let white: Hsla = rgb(0xffffff).into();
+-        let on_accent = if contrast(accent, black) > contrast(accent, white) {
+-            black
++        let bright = if panels
++            .iter()
++            .all(|&bg| contrast(bg, bright) >= MIN_CONTRAST)
++        {
++            bright
+         } else {
+-            white
++            limit
+         };
++        let accent = readable(accent, limit, &panels);
++        let danger = readable(required(&["red", "color1"])?, limit, &panels);
++        let warning = readable(required(&["yellow", "color3"])?, limit, &panels);
++        let success = readable(required(&["green", "color2"])?, limit, &panels);
+         Ok(Self {
+             name: name.to_owned().into(),
+             appearance,
+             background,
+             foreground,
+             accent,
+-            on_accent,
++            on_accent: contrasting_ink(accent),
+             surface,
+             inset,
+             bright,
+@@ -193,13 +215,55 @@
+                 .unwrap_or_else(|| mix(background, accent, 0.2)),
+             border: color(&["muted", "color8"])?
+                 .unwrap_or_else(|| mix(background, foreground, 0.25)),
+-            danger: required(&["red", "color1"])?,
+-            warning: required(&["yellow", "color3"])?,
+-            success: required(&["green", "color2"])?,
++            danger,
++            warning,
++            success,
+             font: ".SystemUIFont".into(),
+             mono_font: crate::theme::default_mono_font(),
+         })
+     }
++    // Inverted selections often use the canvas itself as the text color.
++    pub(crate) fn selection_ink(&self, preferred: Hsla) -> Hsla {
++        [preferred, self.background]
++            .into_iter()
++            .find(|&ink| contrast(self.selection, ink) >= MIN_CONTRAST)
++            .unwrap_or_else(|| contrasting_ink(self.selection))
++    }
++}
++
++const MIN_CONTRAST: f32 = 4.5;
++
++fn contrasting_ink(background: Hsla) -> Hsla {
++    let black = rgb(0x000000).into();
++    let white = rgb(0xffffff).into();
++    if contrast(background, black) > contrast(background, white) {
++        black
++    } else {
++        white
++    }
++}
++
++// Keep readable theme colors exact. For the others, tint or shade just
++// enough to pass on every relevant surface, to one 8-bit channel step.
++fn readable(ink: Hsla, limit: Hsla, surfaces: &[Hsla]) -> Hsla {
++    let passes = |color| {
++        surfaces
++            .iter()
++            .all(|&bg| contrast(bg, color) >= MIN_CONTRAST)
++    };
++    if passes(ink) {
++        return ink;
++    }
++    let (mut low, mut high) = (0., 1.);
++    for _ in 0..8 {
++        let mid = (low + high) / 2.;
++        if passes(mix(ink, limit, mid)) {
++            high = mid;
++        } else {
++            low = mid;
++        }
++    }
++    mix(ink, limit, high)
+ }
+
+ fn mix(a: Hsla, b: Hsla, amount: f32) -> Hsla {
+--- a/src/theme.rs
++++ b/src/theme.rs
+@@ -125,7 +125,7 @@
+             muted: self.inset,
+             muted_foreground: self.secondary,
+             accent: self.selection,
+-            accent_foreground: self.bright,
++            accent_foreground: self.selection_ink(self.bright),
+             destructive: self.danger,
+             destructive_foreground: self.background,
+             border: self.border,
