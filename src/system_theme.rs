@@ -122,7 +122,10 @@ impl Theme {
     }
 
     /// Supports both ANSI `color0..15` and semantic Omarchy palettes.
-    /// Required roles must be present. Optional surfaces derive from this palette.
+    /// Required roles must be present. Text and neutral surfaces may be
+    /// adjusted to reach 4.5:1 contrast on their intended opaque backgrounds.
+    /// Without `bright_foreground`, headings also match or exceed the body
+    /// text's contrast on the canvas.
     pub fn from_colors_toml(name: &str, contents: &str) -> Result<Self, ThemeLoadError> {
         let values: toml::Table =
             toml::from_str(contents).map_err(|error| ThemeLoadError(error.to_string()))?;
@@ -165,7 +168,7 @@ impl Theme {
         };
         // Derive neutral layers from the user's colors, never another theme.
         // A shared ink must work on every neutral layer that carries it.
-        // If a layer reverses polarity, use the canvas for that layer alone.
+        // Use the canvas for a layer that cannot carry its strongest ink.
         let limit = contrasting_ink(background);
         let layer = |fill| {
             if contrast(fill, limit) >= MIN_CONTRAST {
@@ -184,13 +187,17 @@ impl Theme {
         let neutrals = [background, surface, inset];
         let foreground = readable(foreground, limit, &neutrals);
         let secondary = readable(mix(background, foreground, 0.75), limit, &neutrals);
-        // Selection ink may be the canvas itself (inverted terminal selections).
-        // Headings need the strongest emphasis when that fallback is unusable.
-        let bright =
-            color(&["bright_foreground", "selection_foreground", "cursor"])?.unwrap_or(foreground);
-        let bright = if panels
-            .iter()
-            .all(|&bg| contrast(bg, bright) >= MIN_CONTRAST)
+        // Respect a readable heading chosen by the theme. Selection and
+        // cursor colors can be inverted or dimmer than ordinary body text.
+        let (bright, canvas_minimum) = match color(&["bright_foreground"])? {
+            Some(ink) => (ink, MIN_CONTRAST),
+            None => (
+                color(&["selection_foreground", "cursor"])?.unwrap_or(foreground),
+                contrast(background, foreground),
+            ),
+        };
+        let bright = if contrast(background, bright) >= canvas_minimum
+            && contrast(surface, bright) >= MIN_CONTRAST
         {
             bright
         } else {
@@ -636,6 +643,7 @@ mod tests {
         let source = "mode = 'dark'\nbackground = '#1a1b26'\nforeground = '#a9b1d6'\naccent = '#7aa2f7'\nred = '#f7768e'\ngreen = '#9ece6a'\nyellow = '#e0af68'\nlighter_background = '#24283b'\nselection = '#292e42'\n";
         let theme = Theme::from_colors_toml("Custom", source).unwrap();
         assert_eq!(theme.foreground, Hsla::from(rgb(0xa9b1d6)));
+        assert_eq!(theme.bright, theme.foreground);
         assert_eq!(theme.accent, Hsla::from(rgb(0x7aa2f7)));
         assert_eq!(theme.surface, Hsla::from(rgb(0x24283b)));
         assert_eq!(theme.selection, Hsla::from(rgb(0x292e42)));
@@ -716,6 +724,62 @@ mod tests {
         }
     }
 
+    // The reproduction from #22 uses dark text on a white selection.
+    const VOID: &str = r##"background = "#05010C"
+foreground = "#FFFFFF"
+accent = "#BB9AF7"
+cursor = "#814DDE"
+selection_foreground = "#05010C"
+selection_background = "#FFFFFF"
+color1 = "#F07178"
+color2 = "#C2B8FF"
+color3 = "#DDCCFF"
+"##;
+
+    #[test]
+    fn void_keeps_dark_selection_text_and_light_headings() {
+        let theme = Theme::from_colors_toml("Void", VOID).unwrap();
+        assert_eq!(theme.bright, Hsla::from(rgb(0xffffff)));
+        let tokens = theme.tokens();
+        assert_eq!(tokens.accent, Hsla::from(rgb(0xffffff)));
+        assert_eq!(tokens.accent_foreground, Hsla::from(rgb(0x05010c)));
+        assert_readable(&theme);
+    }
+
+    #[test]
+    fn inferred_headings_have_at_least_the_contrast_of_body_text() {
+        // Both grays pass 4.5:1 on the canvas and panel, but are weaker
+        // than the body text in their respective dark and light themes.
+        let dark = ANSI
+            .replace("#fffcf0", "#05010c")
+            .replace("#100f0f", "#ffffff");
+        for key in ["selection_foreground", "cursor"] {
+            let source = format!("{dark}{key} = '#999999'\n");
+            let theme = Theme::from_colors_toml(key, &source).unwrap();
+            assert_eq!(theme.bright, theme.foreground, "{key}");
+
+            let source = format!("{ANSI}{key} = '#606060'\n");
+            let theme = Theme::from_colors_toml(key, &source).unwrap();
+            assert!(
+                contrast(theme.background, theme.bright)
+                    >= contrast(theme.background, theme.foreground),
+                "{key}"
+            );
+
+            let stronger = format!("{ANSI}{key} = '#080808'\n");
+            let theme = Theme::from_colors_toml(key, &stronger).unwrap();
+            assert_eq!(theme.bright, Hsla::from(rgb(0x080808)), "{key}");
+        }
+    }
+
+    #[test]
+    fn readable_explicit_headings_take_precedence_over_fallbacks() {
+        let source =
+            format!("{ANSI}bright_foreground = '#606060'\nselection_foreground = '#000000'\n");
+        let theme = Theme::from_colors_toml("Explicit", &source).unwrap();
+        assert_eq!(theme.bright, Hsla::from(rgb(0x606060)));
+    }
+
     #[test]
     fn inverted_selection_ink_does_not_hide_headings() {
         // Aetheria uses the canvas color for text on a teal selection.
@@ -729,6 +793,7 @@ color1 = '#c8e967'
 color2 = '#e20342'
 color3 = '#7cd699'";
         let theme = Theme::from_colors_toml("Aetheria", source).unwrap();
+        assert_eq!(theme.bright, Hsla::from(rgb(0xffffff)));
         assert_eq!(theme.selection, theme.foreground);
         assert_eq!(theme.selection_ink(theme.foreground), theme.background);
         assert_eq!(theme.tokens().accent_foreground, theme.background);
@@ -751,6 +816,9 @@ color3 = '#7cd699'";
         );
         let theme = Theme::from_colors_toml("Inverted", &source).unwrap();
         assert_eq!(theme.background, Hsla::from(rgb(0xfffcf0)));
+        assert_eq!(theme.surface, theme.background);
+        assert_eq!(theme.inset, theme.background);
+        assert_eq!(theme.bright, Hsla::from(rgb(0x000000)));
         assert_readable(&theme);
     }
 
@@ -761,13 +829,14 @@ color3 = '#7cd699'";
 foreground = '#757575'
 lighter_background = '#cccccc'
 dark_background = '#dddddd'
-bright_foreground = '#ffffff'
+bright_foreground = '#757575'
 accent = '#ffff00'
 red = '#ff9999'
 green = '#99ff99'
 yellow = '#ffee99'";
         let theme = Theme::from_colors_toml("Light", source).unwrap();
         assert_eq!(theme.surface, Hsla::from(rgb(0xcccccc)));
+        assert_eq!(theme.bright, Hsla::from(rgb(0x000000)));
         // Darkening pale yellow should keep its hue instead of turning it black.
         let accent: Rgba = theme.accent.into();
         assert!(accent.r > accent.b && accent.g > accent.b);

@@ -37,6 +37,12 @@ If the current directory does not exist, the loader supports the legacy `$HOME/.
 
 Both ANSI `color0..15` and semantic Omarchy color formats are supported. Missing files, insufficient permissions, invalid formats or missing required colors cause the entire palette to fall back to Tokyo Night. Non-Omarchy systems require no configuration.
 
+The loader checks text on its intended opaque surfaces and adjusts colors
+below 4.5:1 contrast. When `bright_foreground` is missing, headings must
+also have at least as much contrast as body text on the canvas. The
+`accent_foreground` token and number input hover icons are checked
+against the selection fill separately.
+
 Theme locations and the theme-name file follow the [Omarchy theme-set script](https://github.com/basecamp/omarchy/blob/master/bin/omarchy-theme-set). See the [ANSI theme](https://github.com/basecamp/omarchy/blob/master/themes/tokyo-night/colors.toml) and [semantic theme](https://github.com/basecamp/omarchy/blob/quattro/themes/tokyo-night/colors.toml) for color formats.
 
 Native applications follow the system theme after `init`: filesystem events detect palette edits and theme symlink replacements, and all windows update only when the theme changes. Applying an explicit theme with `Theme::apply(cx)` stops following; `Theme::follow_system(cx)` resumes it. `Theme::system_or_default()` remains a one-time snapshot. `Theme::follow_system(cx)` does nothing in browsers; initialization still supplies the default palette. `shell.toml` size and state overrides are not yet implemented. Flexoki Light is available for previewing light colors; the gallery follows the system theme by default.
